@@ -66,6 +66,13 @@ h2 { margin: 0; font-size: 16px; letter-spacing: -.015em; }
 .currency-total { font-size: 16px; font-weight: 700; }
 .backup-reminder { margin: -10px 0 18px; color: var(--muted); font-size: 12px; }
 .backup-reminder.due { color: var(--orange); }
+.migration-panel {
+  display: flex; justify-content: space-between; align-items: center; gap: 16px;
+  margin: 0 0 18px; padding: 14px; border: 1px solid #536a37; border-radius: 11px;
+  background: #1b2618;
+}
+.migration-panel p { margin: 3px 0 0; color: var(--muted); font-size: 12px; }
+.migration-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .button.disabled { opacity: .7; cursor: wait; }
 .import-panel { margin-bottom: 18px; }
 .import-instructions, .import-privacy { margin: 0 0 12px; }
@@ -190,4 +197,119 @@ td.notes { max-width: 200px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .selection-actions { align-items: stretch; }
   .selection-actions .button { width: 100%; }
   .selection-actions .hint { width: 100%; }
+}
+
+.page-header { align-items: center; }
+.data-menu { position: relative; flex: 0 0 auto; }
+.account-menu { position: relative; flex: 0 1 auto; max-width: 260px; }
+.data-menu > summary { list-style: none; }
+.data-menu > summary::-webkit-details-marker { display: none; }
+.account-menu > summary { list-style: none; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-menu > summary::-webkit-details-marker { display: none; }
+.data-menu-panel {
+  position: absolute; z-index: 5; top: calc(100% + 8px); right: 0;
+  display: grid; gap: 5px; width: min(250px, calc(100vw - 28px));
+  padding: 10px; border: 1px solid var(--line); border-radius: 11px;
+  background: var(--panel); box-shadow: 0 14px 32px #0006;
+}
+.data-menu-panel strong { padding: 5px 8px 2px; color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .1em; }
+.data-menu-panel button { border: 0; border-radius: 7px; padding: 8px; color: var(--text); background: transparent; text-align: left; cursor: pointer; }
+.data-menu-panel button:hover { background: var(--panel-2); }
+.data-menu-panel button:disabled { cursor: wait; opacity: .7; }
+.account-menu-panel {
+  position: absolute; z-index: 5; top: calc(100% + 8px); right: 0;
+  display: grid; gap: 5px; width: min(270px, calc(100vw - 28px));
+  padding: 10px; border: 1px solid var(--line); border-radius: 11px;
+  background: var(--panel); box-shadow: 0 14px 32px #0006;
+}
+.account-email { padding: 5px 8px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.account-menu-panel button {
+  border: 0; border-radius: 7px; padding: 8px; color: var(--text);
+  background: transparent; text-align: left; cursor: pointer;
+}
+.account-menu-panel button:hover { background: var(--panel-2); }
+.account-menu-panel button.danger-button { color: #ffc1b8; }
+.tab-list { display: flex; gap: 5px; margin: 0 0 18px; border-bottom: 1px solid var(--line); }
+.tab-list [role="tab"] {
+  border: 0; border-bottom: 2px solid transparent; padding: 11px 15px;
+  color: var(--muted); background: transparent; font-weight: 680; cursor: pointer;
+}
+.tab-list [role="tab"][aria-selected="true"] { border-color: var(--green); color: var(--text); }
+.tab-list [role="tab"]:focus-visible, .button:focus-visible, .small-button:focus-visible,
+.domain-link:focus-visible, tr[tabindex="0"]:focus-visible, summary:focus-visible, .control:focus-visible {
+  outline: 2px solid var(--green); outline-offset: 2px;
+}
+.tab-panel { min-width: 0; }
+.tab-panel:focus { outline: none; }
+.lookup-panel { padding: 0; }
+.lookup-summary { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 16px 18px; cursor: pointer; font-size: 15px; font-weight: 700; }
+.lookup-summary::-webkit-details-marker { display: none; }
+.lookup-summary::after { content: "+"; color: var(--green); font-size: 20px; }
+.lookup-panel[open] .lookup-summary::after { content: "−"; }
+.lookup-hint { padding: 0 18px; margin-top: -6px; }
+.lookup-form, .lookup-message, .lookup-result { margin-left: 18px; margin-right: 18px; }
+.lookup-form { margin-top: 12px; }
+.lookup-message { min-height: 16px; }
+.lookup-result { margin-bottom: 18px; }
+.metrics { margin-top: 14px; }
+.attention-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.attention-card { min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); }
+.attention-card h3, .breakdown-grid h3 { margin: 0; color: var(--muted); font-size: 12px; font-weight: 650; }
+.attention-count { display: block; margin: 6px 0 8px; font-size: 25px; }
+.attention-list, .breakdown-list { margin: 0; padding: 0; list-style: none; }
+.attention-list { max-height: 185px; overflow: auto; }
+.attention-list li, .breakdown-list li { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; padding: 7px 0; border-top: 1px solid var(--line); font-size: 12px; }
+.attention-list li > span { flex: 0 0 auto; color: var(--muted); }
+.domain-link { border: 0; padding: 0; color: var(--blue); background: transparent; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+.empty-home { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.empty-home p { margin: 0; color: var(--muted); }
+.breakdown-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
+.breakdown-list { margin-top: 8px; }
+.breakdown-list li > span { overflow-wrap: anywhere; }
+.single-panel-grid { grid-template-columns: 1fr; }
+.import-entry-actions { display: flex; flex-wrap: wrap; gap: 9px; margin-bottom: 14px; }
+.editor-panel { margin-top: 18px; }
+.table-head { align-items: flex-end; }
+.filters { justify-content: flex-end; }
+.table-wrap table { min-width: 700px; }
+.table-wrap tbody tr[tabindex="0"] { cursor: pointer; }
+.table-wrap tbody tr[tabindex="0"]:hover { background: #202a25; }
+.domain-heading, .domain { display: flex; align-items: center; gap: 9px; }
+.domain-heading input, .domain input { flex: 0 0 auto; }
+.status-pill { display: inline-flex; padding: 3px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel-2); white-space: nowrap; }
+.status-keep { color: var(--green); }
+.status-sell, .status-drop { color: var(--orange); }
+.status-sold { color: var(--blue); }
+.status-unknown { color: var(--muted); }
+.empty-action { display: flex; margin: 12px auto 0; }
+.domain-detail-panel { margin-top: 14px; }
+.domain-detail-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 0; }
+.domain-detail-field { min-width: 0; padding: 10px 12px; border-radius: 9px; background: var(--panel-2); }
+.domain-detail-field dt { color: var(--muted); font-size: 11px; }
+.domain-detail-field dd { margin: 3px 0 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.domain-detail-grid .domain-detail-field:last-child { grid-column: span 2; }
+
+@media (max-width: 900px) {
+  .attention-grid { grid-template-columns: 1fr; }
+  .domain-detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 760px) {
+  .table-wrap table { min-width: 0; }
+  .table-wrap tbody td.domain { display: flex; align-items: center; text-align: left; }
+  .table-wrap tbody td.domain::before { display: none; }
+}
+
+@media (max-width: 600px) {
+  .page-header { align-items: flex-start; }
+  .data-menu, .account-menu { align-self: flex-end; }
+  .migration-panel { align-items: stretch; flex-direction: column; }
+  .tab-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; }
+  .tab-list [role="tab"] { padding: 10px 4px; font-size: 12px; }
+  .attention-grid, .breakdown-grid, .domain-detail-grid { grid-template-columns: 1fr; }
+  .domain-detail-grid .domain-detail-field:last-child { grid-column: auto; }
+  .empty-home { align-items: stretch; flex-direction: column; }
+  .lookup-summary { align-items: flex-start; }
+  .lookup-summary .hint { max-width: 48%; text-align: right; }
+  .lookup-form, .lookup-message, .lookup-result { margin-left: 12px; margin-right: 12px; }
 }

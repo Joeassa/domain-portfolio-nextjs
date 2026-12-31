@@ -1,5 +1,6 @@
 import { domainToASCII } from "node:url";
 import { NextResponse } from "next/server";
+import { createClient } from "@/lib/supabase/server";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
@@ -90,19 +91,12 @@ function normalizeDomain(value: unknown): string | null {
   return ascii;
 }
 
-function clientKey(request: Request) {
-  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  return forwarded || realIp || "unknown-client";
-}
-
-function checkRateLimit(request: Request) {
+function checkRateLimit(userId: string) {
   const now = Date.now();
   for (const [key, bucket] of rateBuckets) {
     if (bucket.resetAt <= now) rateBuckets.delete(key);
   }
-  const key = clientKey(request);
-  let bucket = rateBuckets.get(key);
+  let bucket = rateBuckets.get(userId);
   if (!bucket || bucket.resetAt <= now) {
     bucket = { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
   }
@@ -110,7 +104,7 @@ function checkRateLimit(request: Request) {
     return { allowed: false, retryAfter: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)) };
   }
   bucket.count += 1;
-  rateBuckets.set(key, bucket);
+  rateBuckets.set(userId, bucket);
   while (rateBuckets.size > 5000) rateBuckets.delete(rateBuckets.keys().next().value!);
   return { allowed: true, retryAfter: 0 };
 }
@@ -404,7 +398,22 @@ export async function POST(request: Request) {
   const domain = normalizeDomain(payload.domain);
   if (!domain) return jsonError(400, "Enter a valid fully qualified domain name.");
 
-  const rate = checkRateLimit(request);
+  let userId: string;
+  try {
+    const supabase = await createClient();
+    const { data: { user }, error } = await supabase.auth.getUser();
+    if (error) {
+      console.error(`[lookup] Could not verify the account: ${error.message}`);
+      return jsonError(503, "Could not verify your account. Try again shortly.");
+    }
+    if (!user) return jsonError(401, "Log in to use domain lookup.");
+    userId = user.id;
+  } catch (error) {
+    console.error("[lookup] Authentication check failed:", error);
+    return jsonError(503, "Domain lookup authentication is temporarily unavailable.");
+  }
+
+  const rate = checkRateLimit(userId);
   if (!rate.allowed) {
     return jsonError(429, "Rate limited. Wait before trying again.", { "Retry-After": String(rate.retryAfter) });
   }
