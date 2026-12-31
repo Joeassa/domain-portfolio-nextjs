@@ -371,8 +371,21 @@ async function lookup(domain: string, refresh: boolean): Promise<PublicLookup> {
 
 export async function POST(request: Request) {
   const origin = request.headers.get("origin");
-  if (origin && origin !== new URL(request.url).origin) {
-    return jsonError(403, "Cross-origin lookup requests are not allowed.");
+  if (origin) {
+    const requestUrl = new URL(request.url);
+    const host = (request.headers.get("x-forwarded-host")?.split(",")[0]?.trim() ??
+      request.headers.get("host") ?? requestUrl.host).toLowerCase();
+    const protocol = (request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() ??
+      requestUrl.protocol.slice(0, -1)).toLowerCase();
+    let originUrl: URL;
+    try {
+      originUrl = new URL(origin);
+    } catch {
+      return jsonError(403, "Cross-origin lookup requests are not allowed.");
+    }
+    if (originUrl.host.toLowerCase() !== host || originUrl.protocol.slice(0, -1).toLowerCase() !== protocol) {
+      return jsonError(403, "Cross-origin lookup requests are not allowed.");
+    }
   }
   let payload: unknown;
   try {

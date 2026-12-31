@@ -1,8 +1,8 @@
 "use client";
 
-import { ChangeEvent, FormEvent, useEffect, useMemo, useState } from "react";
+import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 
-type Status = "" | "Keep" | "Sell" | "Drop";
+type Status = "" | "Keep" | "Sell" | "Drop" | "Sold";
 type AutoRenew = "" | "yes" | "no";
 type LookupStatus = "registered" | "not_found" | "unsupported";
 
@@ -23,9 +23,13 @@ type DomainRecord = {
   renewalCurrency: string;
   autoRenew: AutoRenew;
   purchasePrice: string;
+  purchaseCurrency?: string;
   askingPrice: string;
   status: Status;
   notes: string;
+  saleDate?: string;
+  salePrice?: string;
+  saleCurrency?: string;
   rdap?: SavedRdap | null;
 };
 
@@ -46,9 +50,12 @@ type LookupResult = {
 type Notice = { message: string; error: boolean };
 
 const STORAGE_KEY = "domain-portfolio-manual-v1";
+const LAST_BACKUP_KEY = "domain-portfolio-last-backup-v1";
 const BACKUP_FORMAT = "domain-portfolio-backup";
-const STATUSES: Status[] = ["Keep", "Sell", "Drop"];
+const STATUSES: Status[] = ["Keep", "Sell", "Drop", "Sold"];
 const AUTO_RENEW_VALUES: AutoRenew[] = ["", "yes", "no"];
+const LOOKUP_LIMIT = 20;
+const LOOKUP_WINDOW_MS = 10 * 60 * 1000;
 
 const EMPTY_FORM: DomainRecord = {
   domain: "",
@@ -58,9 +65,13 @@ const EMPTY_FORM: DomainRecord = {
   renewalCurrency: "",
   autoRenew: "",
   purchasePrice: "",
+  purchaseCurrency: "",
   askingPrice: "",
   status: "",
   notes: "",
+  saleDate: "",
+  salePrice: "",
+  saleCurrency: "",
   rdap: null,
 };
 
@@ -100,7 +111,8 @@ function validateRecord(value: unknown): value is DomainRecord {
   const record = value as Partial<DomainRecord>;
   const allowed = [
     "domain", "registrar", "expiryDate", "renewalPrice", "renewalCurrency", "autoRenew",
-    "purchasePrice", "askingPrice", "status", "notes", "rdap",
+    "purchasePrice", "purchaseCurrency", "askingPrice", "status", "notes",
+    "saleDate", "salePrice", "saleCurrency", "rdap",
   ];
   if (!Object.keys(value).every((key) => allowed.includes(key))) return false;
   if (typeof record.domain !== "string" || !record.domain.trim() || /\s/.test(record.domain.trim())) return false;
@@ -109,13 +121,31 @@ function validateRecord(value: unknown): value is DomainRecord {
       typeof record.autoRenew !== "string" || typeof record.purchasePrice !== "string" ||
       typeof record.askingPrice !== "string" || typeof record.status !== "string" ||
       typeof record.notes !== "string") return false;
+  if ((record.purchaseCurrency !== undefined && typeof record.purchaseCurrency !== "string") ||
+      (record.saleDate !== undefined && typeof record.saleDate !== "string") ||
+      (record.salePrice !== undefined && typeof record.salePrice !== "string") ||
+      (record.saleCurrency !== undefined && typeof record.saleCurrency !== "string")) return false;
   if (!isValidDate(record.expiryDate) || !isValidPrice(record.renewalPrice) ||
-      !isValidPrice(record.purchasePrice) || !isValidPrice(record.askingPrice)) return false;
-  if (record.renewalCurrency && !/^[A-Za-z]{3}$/.test(record.renewalCurrency)) return false;
+      !isValidPrice(record.purchasePrice) || !isValidPrice(record.askingPrice) ||
+      !isValidPrice(record.salePrice ?? "")) return false;
+  if (record.saleDate !== undefined && !isValidDate(record.saleDate)) return false;
+  if ([record.renewalCurrency, record.purchaseCurrency ?? "", record.saleCurrency ?? ""]
+    .some((currency) => currency !== "" && !/^[A-Za-z]{3}$/.test(currency))) return false;
   if (!AUTO_RENEW_VALUES.includes(record.autoRenew as AutoRenew)) return false;
   if (record.status && !STATUSES.includes(record.status as Status)) return false;
   if (record.rdap !== undefined && record.rdap !== null && !isSavedRdap(record.rdap)) return false;
   return true;
+}
+
+function normalizeRecord(record: DomainRecord): DomainRecord {
+  return {
+    ...EMPTY_FORM,
+    ...record,
+    purchaseCurrency: record.purchaseCurrency ?? "",
+    saleDate: record.saleDate ?? "",
+    salePrice: record.salePrice ?? "",
+    saleCurrency: record.saleCurrency ?? "",
+  };
 }
 
 function hasUniqueDomains(records: DomainRecord[]) {
@@ -155,6 +185,50 @@ function formatAmount(value: string) {
   return new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(Number(value));
 }
 
+function localDate(value: string) {
+  if (!isValidDate(value) || !value) return null;
+  const [year, month, day] = value.split("-").map(Number);
+  return new Date(year, month - 1, day);
+}
+
+function dayDifference(value: string, today = new Date()) {
+  const expiry = localDate(value);
+  if (!expiry) return null;
+  const start = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  return Math.round((expiry.getTime() - start.getTime()) / 86400000);
+}
+
+function csvCell(value: string) {
+  const safe = /^[\s]*[=+\-@]/.test(value) ? `'${value}` : value;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
+function escapeIcs(value: string) {
+  return value.replace(/\\/g, "\\\\").replace(/\r?\n/g, "\\n").replace(/,/g, "\\,").replace(/;/g, "\\;");
+}
+
+function icsDate(date: Date) {
+  return `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, "0")}${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function shiftDate(value: string, days: number) {
+  const date = localDate(value);
+  if (!date) return null;
+  date.setDate(date.getDate() - days);
+  return date;
+}
+
+function downloadFile(filename: string, contents: string, type: string) {
+  const url = URL.createObjectURL(new Blob([contents], { type }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function expiryDateForDomain(domain: string) {
   const match = domain.match(/(\.[^.]+)$/);
   return match ? match[1].toLowerCase() : "";
@@ -191,6 +265,12 @@ export default function Home() {
   const [lookupResult, setLookupResult] = useState<LookupResult | null>(null);
   const [lookupMessage, setLookupMessage] = useState("");
   const [lookupBusy, setLookupBusy] = useState(false);
+  const [selectedDomains, setSelectedDomains] = useState<string[]>([]);
+  const [sortBy, setSortBy] = useState<"name" | "expiry" | "price">("name");
+  const [lastBackupAt, setLastBackupAt] = useState("");
+  const [currentTime, setCurrentTime] = useState(0);
+  const lookupCalls = useRef<number[]>([]);
+  const domainsRef = useRef<DomainRecord[]>([]);
 
   useEffect(() => {
     try {
@@ -201,26 +281,57 @@ export default function Home() {
         throw new Error("Saved data is not a valid domain list.");
       }
       // Load browser-only storage after hydration to avoid an SSR mismatch.
+      const restored = parsed.map(normalizeRecord);
+      domainsRef.current = restored;
       // eslint-disable-next-line react-hooks/set-state-in-effect
-      setDomains(parsed);
+      setDomains(restored);
     } catch (error) {
       setNotice({ message: `Could not read the saved list: ${getErrorMessage(error)} Import a valid backup to recover it.`, error: true });
     }
+    try {
+      const backupAt = window.localStorage.getItem(LAST_BACKUP_KEY);
+      if (backupAt && !Number.isNaN(Date.parse(backupAt))) {
+        setLastBackupAt(backupAt);
+      }
+    } catch (error) {
+      setNotice({ message: `Could not read the backup date from this browser: ${getErrorMessage(error)}`, error: true });
+    }
+  }, []);
+
+  useEffect(() => {
+    const startup = window.setTimeout(() => setCurrentTime(Date.now()), 0);
+    const timer = window.setInterval(() => setCurrentTime(Date.now()), 60000);
+    return () => {
+      window.clearTimeout(startup);
+      window.clearInterval(timer);
+    };
   }, []);
 
   const filteredDomains = useMemo(() => {
     const query = search.trim().toLowerCase();
-    return domains.filter((item) => {
+    const matching = domains.filter((item) => {
       const haystack = [
         item.domain, item.registrar, item.expiryDate, item.renewalPrice, item.renewalCurrency,
-        item.autoRenew, item.purchasePrice, item.askingPrice, item.status, item.notes,
+        item.autoRenew, item.purchasePrice, item.purchaseCurrency, item.askingPrice,
+        item.saleDate, item.salePrice, item.saleCurrency, item.status, item.notes,
       ].join(" ").toLowerCase();
       return (!query || haystack.includes(query)) &&
         (!extensionFilter || expiryDateForDomain(item.domain) === extensionFilter) &&
         (!registrarFilter || item.registrar === registrarFilter) &&
         (!statusFilter || (statusFilter === "__unknown__" ? !item.status : item.status === statusFilter));
-    }).sort((a, b) => a.domain.localeCompare(b.domain));
-  }, [domains, search, extensionFilter, registrarFilter, statusFilter]);
+    });
+    return matching.sort((a, b) => {
+      if (sortBy === "expiry") {
+        return (a.expiryDate || "9999-99-99").localeCompare(b.expiryDate || "9999-99-99") || a.domain.localeCompare(b.domain);
+      }
+      if (sortBy === "price") {
+        const left = a.renewalPrice === "" ? Number.POSITIVE_INFINITY : Number(a.renewalPrice);
+        const right = b.renewalPrice === "" ? Number.POSITIVE_INFINITY : Number(b.renewalPrice);
+        return left - right || a.domain.localeCompare(b.domain);
+      }
+      return a.domain.localeCompare(b.domain);
+    });
+  }, [domains, search, extensionFilter, registrarFilter, statusFilter, sortBy]);
 
   const renewalTotals = useMemo(() => {
     const groups = new Map<string, number>();
@@ -244,10 +355,36 @@ export default function Home() {
     () => [...new Set(domains.map((domain) => domain.registrar).filter(Boolean))].sort((a, b) => a.localeCompare(b)),
     [domains],
   );
+  const actionNeeded = useMemo(() => domains.map((domain) => {
+    const days = dayDifference(domain.expiryDate);
+    const reasons: string[] = [];
+    if (days !== null && days < 0) reasons.push("Expired");
+    else if (days !== null && days <= 30) reasons.push(`Expires in ${days} day${days === 1 ? "" : "s"}`);
+    if (domain.autoRenew === "no") reasons.push("Auto-renew off");
+    else if (!domain.autoRenew) reasons.push("Auto-renew unknown");
+    return { domain, days, reasons };
+  }).filter((entry) => entry.reasons.length > 0)
+    .sort((a, b) => (a.days ?? Number.POSITIVE_INFINITY) - (b.days ?? Number.POSITIVE_INFINITY) ||
+      a.domain.domain.localeCompare(b.domain.domain)), [domains]);
+  const profitTotals = useMemo(() => {
+    const groups = new Map<string, number>();
+    let notComparable = 0;
+    for (const domain of domains) {
+      if (domain.status !== "Sold") continue;
+      if (!domain.purchasePrice || !domain.salePrice) continue;
+      if (!domain.purchaseCurrency || !domain.saleCurrency || domain.purchaseCurrency !== domain.saleCurrency) {
+        notComparable += 1;
+        continue;
+      }
+      groups.set(domain.saleCurrency, (groups.get(domain.saleCurrency) ?? 0) + Number(domain.salePrice) - Number(domain.purchasePrice));
+    }
+    return { groups: [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)), notComparable };
+  }, [domains]);
 
   function commit(next: DomainRecord[]) {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      domainsRef.current = next;
       setDomains(next);
       return true;
     } catch {
@@ -268,6 +405,8 @@ export default function Home() {
       domain: form.domain.trim(),
       registrar: form.registrar.trim(),
       renewalCurrency: form.renewalCurrency.trim().toUpperCase(),
+      purchaseCurrency: (form.purchaseCurrency ?? "").trim().toUpperCase(),
+      saleCurrency: (form.saleCurrency ?? "").trim().toUpperCase(),
       notes: form.notes.trim(),
     };
     if (!record.domain) {
@@ -282,12 +421,18 @@ export default function Home() {
       setNotice({ message: "Expiry dates must be valid dates.", error: true });
       return;
     }
-    if (!isValidPrice(record.renewalPrice) || !isValidPrice(record.purchasePrice) || !isValidPrice(record.askingPrice)) {
+    if (!isValidDate(record.saleDate ?? "")) {
+      setNotice({ message: "Sale date must be a valid calendar date.", error: true });
+      return;
+    }
+    if (!isValidPrice(record.renewalPrice) || !isValidPrice(record.purchasePrice) ||
+        !isValidPrice(record.askingPrice) || !isValidPrice(record.salePrice ?? "")) {
       setNotice({ message: "Prices must be non-negative numbers or blank.", error: true });
       return;
     }
-    if (record.renewalCurrency && !/^[A-Z]{3}$/.test(record.renewalCurrency)) {
-      setNotice({ message: "Renewal currency must be a three-letter ISO code or blank.", error: true });
+    if ([record.renewalCurrency, record.purchaseCurrency, record.saleCurrency]
+      .some((currency) => currency && !/^[A-Z]{3}$/.test(currency))) {
+      setNotice({ message: "Currencies must be three-letter ISO codes or blank.", error: true });
       return;
     }
     const key = normalizedDomain(record.domain);
@@ -315,7 +460,7 @@ export default function Home() {
     const item = domains.find((entry) => normalizedDomain(entry.domain) === domain);
     if (!item) return;
     setEditingDomain(domain);
-    setForm({ ...EMPTY_FORM, ...item });
+    setForm(normalizeRecord(item));
     document.getElementById("editorPanel")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
@@ -323,6 +468,7 @@ export default function Home() {
     const item = domains.find((entry) => normalizedDomain(entry.domain) === domain);
     if (!item || !window.confirm(`Delete "${item.domain}"? This cannot be undone.`)) return;
     if (commit(domains.filter((entry) => normalizedDomain(entry.domain) !== domain))) {
+      setSelectedDomains((current) => current.filter((entry) => entry !== domain));
       if (editingDomain === domain) {
         setForm(EMPTY_FORM);
         setEditingDomain("");
@@ -374,6 +520,13 @@ export default function Home() {
       return;
     }
     if (lookupBusy) return;
+    const now = Date.now();
+    lookupCalls.current = lookupCalls.current.filter((time) => now - time < LOOKUP_WINDOW_MS);
+    if (lookupCalls.current.length >= LOOKUP_LIMIT) {
+      setLookupMessage("Local lookup limit reached (20 requests per 10 minutes). Wait before trying again.");
+      return;
+    }
+    lookupCalls.current.push(now);
     setLookupBusy(true);
     setLookupMessage(refresh ? "Refreshing registry data…" : "Looking up registry data…");
     try {
@@ -398,6 +551,127 @@ export default function Home() {
     } finally {
       setLookupBusy(false);
     }
+  }
+
+  function availableLookupSlots() {
+    const now = Date.now();
+    lookupCalls.current = lookupCalls.current.filter((time) => now - time < LOOKUP_WINDOW_MS);
+    return Math.max(0, LOOKUP_LIMIT - lookupCalls.current.length);
+  }
+
+  async function fetchRegistryResult(domain: string) {
+    const now = Date.now();
+    lookupCalls.current = lookupCalls.current.filter((time) => now - time < LOOKUP_WINDOW_MS);
+    if (lookupCalls.current.length >= LOOKUP_LIMIT) {
+      throw new Error("Local lookup limit reached (20 requests per 10 minutes). Wait before trying again.");
+    }
+    lookupCalls.current.push(now);
+    const response = await fetch("/api/lookup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ domain, refresh: true }),
+    });
+    const body: unknown = await response.json();
+    if (!response.ok) {
+      const message = body && typeof body === "object" && "message" in body && typeof body.message === "string"
+        ? body.message
+        : "The lookup could not be completed.";
+      throw Object.assign(new Error(message), { status: response.status });
+    }
+    return body as LookupResult;
+  }
+
+  async function updateRegistryRecord(domain: string): Promise<"updated" | "unchanged" | "declined" | "failed"> {
+    const records = domainsRef.current;
+    const current = records.find((item) => normalizedDomain(item.domain) === domain);
+    if (!current) return "failed";
+    try {
+      const result = await fetchRegistryResult(current.domain);
+      const registrar = result.registrar && result.registrar !== "unknown" ? result.registrar : "";
+      const expiry = result.expiryDate && result.expiryDate !== "unknown" ? result.expiryDate.slice(0, 10) : "";
+      const previousRdap = current.rdap;
+      const changes: string[] = [];
+      const display = (value: string) => value || "unknown";
+      if (registrar && registrar !== current.registrar) changes.push(`Registrar: ${display(current.registrar)} → ${registrar}`);
+      if (expiry && expiry !== current.expiryDate) changes.push(`Expiry date: ${display(current.expiryDate)} → ${formatPortfolioDate(expiry)}`);
+      if (!previousRdap || previousRdap.status !== result.status) {
+        changes.push(`RDAP status: ${previousRdap?.status ?? "unknown"} → ${result.status.replace("_", " ")}`);
+      }
+      if (result.registrationDate !== "unknown" && result.registrationDate !== (previousRdap?.registrationDate ?? "unknown")) {
+        changes.push(`Registration date: ${formatDate(previousRdap?.registrationDate)} → ${formatDate(result.registrationDate)}`);
+      }
+      if (result.expiryDate !== "unknown" && result.expiryDate !== (previousRdap?.expiryDate ?? "unknown")) {
+        changes.push(`Registry expiry: ${formatDate(previousRdap?.expiryDate)} → ${formatDate(result.expiryDate)}`);
+      }
+      if (result.lastUpdated !== "unknown" && result.lastUpdated !== (previousRdap?.lastUpdated ?? "unknown")) {
+        changes.push(`Last update: ${formatDate(previousRdap?.lastUpdated)} → ${formatDate(result.lastUpdated)}`);
+      }
+      if (result.statusCodes.length && result.statusCodes.join(", ") !== (previousRdap?.statusCodes ?? []).join(", ")) {
+        changes.push(`Status codes: ${previousRdap?.statusCodes.join(", ") || "unknown"} → ${result.statusCodes.join(", ")}`);
+      }
+      if (result.nameservers.length && result.nameservers.join(", ") !== (previousRdap?.nameservers ?? []).join(", ")) {
+        changes.push(`Nameservers: ${previousRdap?.nameservers.join(", ") || "unknown"} → ${result.nameservers.join(", ")}`);
+      }
+      if (!changes.length) return "unchanged";
+      if (!window.confirm(`Registry changes for ${current.domain}:\n\n${changes.join("\n")}\n\nApply these changes?`)) return "declined";
+
+      const rdap: SavedRdap = {
+        status: result.status,
+        registrationDate: result.registrationDate !== "unknown" ? result.registrationDate : previousRdap?.registrationDate ?? "unknown",
+        expiryDate: result.expiryDate !== "unknown" ? result.expiryDate : previousRdap?.expiryDate ?? "unknown",
+        lastUpdated: result.lastUpdated !== "unknown" ? result.lastUpdated : previousRdap?.lastUpdated ?? "unknown",
+        statusCodes: result.statusCodes.length ? result.statusCodes : previousRdap?.statusCodes ?? [],
+        nameservers: result.nameservers.length ? result.nameservers : previousRdap?.nameservers ?? [],
+      };
+      const next = domainsRef.current.map((item) => normalizedDomain(item.domain) === domain
+        ? { ...item, registrar: registrar || item.registrar, expiryDate: expiry || item.expiryDate, rdap }
+        : item);
+      return commit(next) ? "updated" : "failed";
+    } catch (error) {
+      setNotice({ message: `${current.domain}: ${getLookupError(error)}`, error: true });
+      return "failed";
+    }
+  }
+
+  async function handleUpdateOne(domain: string) {
+    if (lookupBusy) return;
+    setLookupBusy(true);
+    const outcome = await updateRegistryRecord(domain);
+    if (outcome === "updated") setNotice({ message: `${domain} updated from registry.`, error: false });
+    else if (outcome === "unchanged") setNotice({ message: `${domain} is already up to date.`, error: false });
+    else if (outcome === "declined") setNotice({ message: `Registry changes for ${domain} were not applied.`, error: false });
+    setLookupBusy(false);
+  }
+
+  async function handleUpdateSelected() {
+    if (lookupBusy) return;
+    const selected = domains.filter((item) => selectedDomains.includes(normalizedDomain(item.domain)));
+    if (!selected.length) return;
+    const allowed = Math.min(LOOKUP_LIMIT, availableLookupSlots());
+    if (!allowed) {
+      setNotice({ message: "Local lookup limit reached (20 requests per 10 minutes). Wait before trying again.", error: true });
+      return;
+    }
+    setLookupBusy(true);
+    const batch = selected.slice(0, allowed);
+    let updated = 0;
+    let unchanged = 0;
+    let declined = 0;
+    let failed = 0;
+    for (const item of batch) {
+      setNotice({ message: `Checking ${item.domain} (${updated + unchanged + declined + failed + 1} of ${batch.length})…`, error: false });
+      const outcome = await updateRegistryRecord(normalizedDomain(item.domain));
+      if (outcome === "updated") updated += 1;
+      else if (outcome === "unchanged") unchanged += 1;
+      else if (outcome === "declined") declined += 1;
+      else failed += 1;
+    }
+    setLookupBusy(false);
+    setSelectedDomains([]);
+    setNotice({
+      message: `Registry refresh complete: ${updated} updated, ${unchanged} unchanged, ${declined} declined, ${failed} failed.${selected.length > batch.length ? ` ${selected.length - batch.length} not checked to stay within the lookup limit.` : ""}`,
+      error: failed > 0,
+    });
   }
 
   function saveLookupToPortfolio() {
@@ -452,7 +726,68 @@ export default function Home() {
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setNotice({ message: "Backup exported.", error: false });
+    const savedAt = new Date().toISOString();
+    try {
+      window.localStorage.setItem(LAST_BACKUP_KEY, savedAt);
+      setLastBackupAt(savedAt);
+      setCurrentTime(Date.parse(savedAt));
+      setNotice({ message: "Backup exported.", error: false });
+    } catch (error) {
+      setNotice({ message: `Backup downloaded, but its date could not be saved in this browser: ${getErrorMessage(error)}`, error: true });
+    }
+  }
+
+  function exportCsv() {
+    const headers = [
+      "domain", "registrar", "expiryDate", "renewalPrice", "renewalCurrency", "autoRenew",
+      "purchasePrice", "purchaseCurrency", "askingPrice", "status", "saleDate", "salePrice",
+      "saleCurrency", "notes", "rdapStatus", "rdapRegistrationDate", "rdapExpiryDate",
+      "rdapLastUpdated", "rdapStatusCodes", "rdapNameservers",
+    ];
+    const rows = domains.map((domain) => headers.map((header) => {
+      const rdapField = header.startsWith("rdap") ? header.slice(4, 5).toLowerCase() + header.slice(5) : "";
+      const value = rdapField
+        ? domain.rdap?.[rdapField as keyof SavedRdap]
+        : domain[header as keyof DomainRecord];
+      return csvCell(Array.isArray(value) ? value.join("; ") : String(value ?? ""));
+    }).join(","));
+    const csv = `\uFEFF${[headers.map(csvCell).join(","), ...rows].join("\r\n")}`;
+    downloadFile("domain-portfolio.csv", csv, "text/csv;charset=utf-8");
+    setNotice({ message: "CSV exported. Spreadsheet formula-like values were escaped.", error: false });
+  }
+
+  function exportCalendar() {
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const stamp = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+    const events: string[] = [];
+    for (const domain of domains) {
+      if (!domain.expiryDate) continue;
+      for (const days of [30, 7]) {
+        const reminder = shiftDate(domain.expiryDate, days);
+        const expiry = localDate(domain.expiryDate);
+        if (!reminder || !expiry || reminder < today) continue;
+        const end = new Date(reminder);
+        end.setDate(end.getDate() + 1);
+        events.push([
+          "BEGIN:VEVENT",
+          `UID:${encodeURIComponent(domain.domain)}-${days}-${domain.expiryDate}@domain-portfolio.local`,
+          `DTSTAMP:${stamp}`,
+          `DTSTART;VALUE=DATE:${icsDate(reminder)}`,
+          `DTEND;VALUE=DATE:${icsDate(end)}`,
+          `SUMMARY:${escapeIcs(`${days}-day renewal reminder: ${domain.domain}`)}`,
+          `DESCRIPTION:${escapeIcs(`Domain expiry date: ${domain.expiryDate}`)}`,
+          "END:VEVENT",
+        ].join("\r\n"));
+      }
+    }
+    if (!events.length) {
+      setNotice({ message: "No future 30-day or 7-day reminders can be created from the known expiry dates.", error: true });
+      return;
+    }
+    const calendar = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Domain Portfolio//Renewal Reminders//EN", ...events, "END:VCALENDAR"].join("\r\n");
+    downloadFile("domain-renewal-reminders.ics", calendar, "text/calendar;charset=utf-8");
+    setNotice({ message: `${events.length} renewal reminder(s) exported. Domains without known expiry dates were skipped.`, error: false });
   }
 
   async function importBackup(event: ChangeEvent<HTMLInputElement>) {
@@ -465,10 +800,11 @@ export default function Home() {
           !Array.isArray(backup.domains) || !backup.domains.every(validateRecord)) {
         throw new Error("This is not a valid domain portfolio backup.");
       }
-      const imported = backup.domains;
+      const imported = backup.domains.map(normalizeRecord);
       if (!hasUniqueDomains(imported)) throw new Error("The backup contains duplicate domains.");
       if (domains.length && !window.confirm(`Replace your current ${domains.length} domain(s) with ${imported.length} from this backup?`)) return;
       if (commit(imported)) {
+        setSelectedDomains([]);
         setForm(EMPTY_FORM);
         setEditingDomain("");
         setNotice({ message: `${imported.length} domain(s) restored from backup.`, error: false });
@@ -493,6 +829,19 @@ export default function Home() {
     }).sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
   }
 
+  function toggleSelected(domain: string, checked: boolean) {
+    setSelectedDomains((current) => checked
+      ? current.includes(domain) ? current : [...current, domain]
+      : current.filter((entry) => entry !== domain));
+  }
+
+  function toggleVisibleSelection(checked: boolean) {
+    const visible = filteredDomains.map((item) => normalizedDomain(item.domain));
+    setSelectedDomains((current) => checked
+      ? [...new Set([...current, ...visible])]
+      : current.filter((domain) => !visible.includes(domain)));
+  }
+
   return (
     <main className="shell">
       <header className="page-header">
@@ -503,12 +852,20 @@ export default function Home() {
         </div>
         <div className="toolbar">
           <button className="button" type="button" onClick={exportBackup}>Export backup</button>
+          <button className="button" type="button" onClick={exportCsv}>Export CSV</button>
+          <button className="button" type="button" onClick={exportCalendar}>Renewal calendar</button>
           <label className="button" htmlFor="importFile">Import backup</label>
           <input id="importFile" type="file" accept=".json,application/json" hidden onChange={importBackup} />
         </div>
       </header>
 
       {notice && <div className={`notice${notice.error ? " error" : ""}`} role="status" aria-live="polite">{notice.message}</div>}
+      <div className={`backup-reminder${!lastBackupAt || (currentTime > 0 && currentTime - Date.parse(lastBackupAt) > 30 * 86400000) ? " due" : ""}`}>
+        Last backup: {lastBackupAt ? formatDate(lastBackupAt) : "never"}.
+        {!lastBackupAt || (currentTime > 0 && currentTime - Date.parse(lastBackupAt) > 30 * 86400000)
+          ? " Please download a backup; backups older than 30 days need refreshing."
+          : " Your backup is less than 30 days old."}
+      </div>
 
       <section className="panel lookup-panel">
         <div className="panel-head">
@@ -569,6 +926,40 @@ export default function Home() {
             Totals use entered prices only; currencies are not converted.
           </div>
         </article>
+        <article className="card">
+          <div className="metric-label">Realized profit by currency</div>
+          <div className="currency-totals">
+            {profitTotals.groups.length
+              ? profitTotals.groups.map(([currency, value]) => (
+                <span className="currency-total" key={currency}>
+                  {currency} {new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(value)}
+                </span>
+              ))
+              : <span className="metric-note">unknown</span>}
+          </div>
+          <div className="metric-note">
+            {profitTotals.notComparable ? `${profitTotals.notComparable} sold domain(s) excluded because prices or matching currencies are unknown. ` : ""}
+            Only entered purchase and sale prices in the same known currency are included.
+          </div>
+        </article>
+      </section>
+
+      <section className="panel action-panel">
+        <div className="panel-head">
+          <h2>Action needed</h2>
+          <span className="hint">{actionNeeded.length} domain(s) need attention</span>
+        </div>
+        {actionNeeded.length ? (
+          <ul className="action-list">
+            {actionNeeded.map(({ domain, reasons }) => (
+              <li key={domain.domain}>
+                <strong>{domain.domain}</strong>
+                <span className="action-reasons">{reasons.join(" · ")}</span>
+                <span className="expiry-date">{domain.expiryDate ? formatPortfolioDate(domain.expiryDate) : "expiry unknown"}</span>
+              </li>
+            ))}
+          </ul>
+        ) : <p className="hint">No expired, soon-expiring, or auto-renew-unknown/off domains.</p>}
       </section>
 
       <section className="grid section-grid">
@@ -629,20 +1020,26 @@ export default function Home() {
               </select>
             </div>
             <Field label="Purchase price" name="purchasePrice" value={form.purchasePrice} onChange={updateForm} type="number" min="0" step="any" />
+            <Field label="Purchase currency (ISO code)" name="purchaseCurrency" value={form.purchaseCurrency ?? ""} onChange={updateForm} maxLength={3} pattern="[A-Za-z]{3}" placeholder="e.g. USD" />
             <Field label="Asking price" name="askingPrice" value={form.askingPrice} onChange={updateForm} type="number" min="0" step="any" />
             <div className="field">
               <label htmlFor="status">Status</label>
               <select id="status" name="status" className="control" value={form.status} onChange={updateForm}>
-                <option value="">Unknown</option><option value="Keep">Keep</option><option value="Sell">Sell</option><option value="Drop">Drop</option>
+                <option value="">Unknown</option><option value="Keep">Keep</option><option value="Sell">Sell</option><option value="Drop">Drop</option><option value="Sold">Sold</option>
               </select>
             </div>
+            {form.status === "Sold" && <>
+              <Field label="Sale date" name="saleDate" value={form.saleDate ?? ""} onChange={updateForm} type="date" />
+              <Field label="Sale price" name="salePrice" value={form.salePrice ?? ""} onChange={updateForm} type="number" min="0" step="any" />
+              <Field label="Sale currency (ISO code)" name="saleCurrency" value={form.saleCurrency ?? ""} onChange={updateForm} maxLength={3} pattern="[A-Za-z]{3}" placeholder="e.g. USD" />
+            </>}
             <div className="field span-4">
               <label htmlFor="notes">Notes</label>
               <textarea id="notes" name="notes" className="control" value={form.notes} onChange={updateForm} />
             </div>
           </div>
           <div className="editor-actions">
-            <button className="button primary" type="submit">{editingDomain ? "Save changes" : "Add domain"}</button>
+            <button className="button primary" type="submit" disabled={lookupBusy}>{editingDomain ? "Save changes" : "Add domain"}</button>
             {editingDomain && <button className="button" type="button" onClick={() => { setEditingDomain(""); setForm(EMPTY_FORM); }}>Cancel edit</button>}
           </div>
         </form>
@@ -652,6 +1049,11 @@ export default function Home() {
         <div className="table-head">
           <div><h2>Domains</h2><div className="hint">{filteredDomains.length} of {domains.length} domains</div></div>
           <div className="filters">
+            <label className="field sort-control" htmlFor="sortBy"><span>Sort by</span>
+              <select id="sortBy" className="control" value={sortBy} onChange={(event) => setSortBy(event.target.value as typeof sortBy)}>
+                <option value="name">Name</option><option value="expiry">Expiry (soonest)</option><option value="price">Renewal price (low to high)</option>
+              </select>
+            </label>
             <label className="sr-only" htmlFor="search">Search domains</label>
             <input id="search" className="control search" type="search" placeholder="Search domains or notes" value={search} onChange={(event) => setSearch(event.target.value)} />
             <label className="sr-only" htmlFor="extensionFilter">Filter by extension</label>
@@ -664,26 +1066,45 @@ export default function Home() {
             </select>
             <label className="sr-only" htmlFor="statusFilter">Filter by status</label>
             <select id="statusFilter" className="control" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
-              <option value="">All statuses</option><option value="Keep">Keep</option><option value="Sell">Sell</option><option value="Drop">Drop</option><option value="__unknown__">Unknown</option>
+              <option value="">All statuses</option><option value="Keep">Keep</option><option value="Sell">Sell</option><option value="Drop">Drop</option><option value="Sold">Sold</option><option value="__unknown__">Unknown</option>
             </select>
+          </div>
+          <div className="selection-actions">
+            <span className="hint">{selectedDomains.length} selected · lookups run one at a time (max 20 per 10 minutes)</span>
+            <button className="button primary" type="button" disabled={lookupBusy || !selectedDomains.length} onClick={() => void handleUpdateSelected()}>
+              {lookupBusy ? "Updating…" : "Update selected from registry"}
+            </button>
+            <button className="button" type="button" disabled={!filteredDomains.length || lookupBusy}
+              onClick={() => toggleVisibleSelection(!filteredDomains.every((item) => selectedDomains.includes(normalizedDomain(item.domain))))}>
+              {filteredDomains.length && filteredDomains.every((item) => selectedDomains.includes(normalizedDomain(item.domain))) ? "Deselect visible" : "Select visible"}
+            </button>
           </div>
         </div>
         <div className="table-wrap">
           <table>
-            <thead><tr><th>Domain</th><th>Registrar</th><th>Expiry date</th><th>Renewal price</th><th>Auto-renew</th><th>Purchase price</th><th>Asking price</th><th>Status</th><th>RDAP details</th><th>Notes</th><th>Actions</th></tr></thead>
+            <thead><tr>
+              <th><input type="checkbox" aria-label="Select all visible domains" checked={filteredDomains.length > 0 && filteredDomains.every((item) => selectedDomains.includes(normalizedDomain(item.domain)))} onChange={(event) => toggleVisibleSelection(event.target.checked)} /></th>
+              <th>Domain</th><th>Registrar</th><th>Expiry date</th><th>Renewal price</th><th>Auto-renew</th><th>Purchase price</th><th>Asking price</th><th>Status</th><th>Sale date</th><th>Sale price</th><th>Profit</th><th>RDAP details</th><th>Notes</th><th>Actions</th>
+            </tr></thead>
             <tbody>
               {filteredDomains.length
                 ? filteredDomains.map((item) => (
-                  <tr key={item.domain}>
-                    <td className="domain">{item.domain}</td>
-                    <td>{item.registrar || "unknown"}</td>
-                    <td>{formatPortfolioDate(item.expiryDate)}</td>
-                    <td>{item.renewalPrice === "" ? "unknown" : `${formatAmount(item.renewalPrice)} ${item.renewalCurrency || "(currency unknown)"}`}</td>
-                    <td>{item.autoRenew === "yes" ? "Yes" : item.autoRenew === "no" ? "No" : "unknown"}</td>
-                    <td>{formatAmount(item.purchasePrice)}</td>
-                    <td>{formatAmount(item.askingPrice)}</td>
-                    <td>{item.status || "unknown"}</td>
-                    <td>
+                  <tr key={normalizedDomain(item.domain)}>
+                    <td data-label="Select"><input type="checkbox" aria-label={`Select ${item.domain}`} checked={selectedDomains.includes(normalizedDomain(item.domain))} onChange={(event) => toggleSelected(normalizedDomain(item.domain), event.target.checked)} /></td>
+                    <td className="domain" data-label="Domain">{item.domain}</td>
+                    <td data-label="Registrar">{item.registrar || "unknown"}</td>
+                    <td data-label="Expiry date">{formatPortfolioDate(item.expiryDate)}</td>
+                    <td data-label="Renewal price">{item.renewalPrice === "" ? "unknown" : `${formatAmount(item.renewalPrice)} ${item.renewalCurrency || "(currency unknown)"}`}</td>
+                    <td data-label="Auto-renew">{item.autoRenew === "yes" ? "Yes" : item.autoRenew === "no" ? "No" : "unknown"}</td>
+                    <td data-label="Purchase price">{item.purchasePrice === "" ? "unknown" : `${formatAmount(item.purchasePrice)} ${item.purchaseCurrency || "(currency unknown)"}`}</td>
+                    <td data-label="Asking price">{formatAmount(item.askingPrice)}</td>
+                    <td data-label="Status">{item.status || "unknown"}</td>
+                    <td data-label="Sale date">{formatPortfolioDate(item.saleDate ?? "")}</td>
+                    <td data-label="Sale price">{!item.salePrice ? "unknown" : `${formatAmount(item.salePrice)} ${item.saleCurrency || "(currency unknown)"}`}</td>
+                    <td data-label="Profit">{item.status === "Sold" && item.purchasePrice && item.salePrice && item.purchaseCurrency && item.purchaseCurrency === item.saleCurrency
+                      ? `${formatAmount(String(Number(item.salePrice) - Number(item.purchasePrice)))} ${item.saleCurrency}`
+                      : "unknown"}</td>
+                    <td data-label="RDAP details">
                       {item.rdap ? (
                         <details className="rdap-details">
                           <summary>{item.rdap.status === "registered" ? "Registered" : item.rdap.status === "not_found" ? "Not found" : "Lookup not supported"}</summary>
@@ -697,14 +1118,15 @@ export default function Home() {
                         </details>
                       ) : "unknown"}
                     </td>
-                    <td className="notes">{item.notes || "unknown"}</td>
-                    <td><div className="actions">
-                      <button className="small-button" type="button" onClick={() => handleEdit(normalizedDomain(item.domain))}>Edit</button>
-                      <button className="small-button delete" type="button" onClick={() => handleDelete(normalizedDomain(item.domain))}>Delete</button>
+                    <td className="notes" data-label="Notes">{item.notes || "unknown"}</td>
+                    <td data-label="Actions"><div className="actions">
+                      <button className="small-button" type="button" disabled={lookupBusy} onClick={() => void handleUpdateOne(normalizedDomain(item.domain))}>Update from registry</button>
+                      <button className="small-button" type="button" disabled={lookupBusy} onClick={() => handleEdit(normalizedDomain(item.domain))}>Edit</button>
+                      <button className="small-button delete" type="button" disabled={lookupBusy} onClick={() => handleDelete(normalizedDomain(item.domain))}>Delete</button>
                     </div></td>
                   </tr>
                 ))
-                : <tr><td className="empty" colSpan={11}>{domains.length ? "No domains match these filters." : "Your list is empty. Add a domain above or paste several names."}</td></tr>}
+                : <tr><td className="empty" colSpan={15}>{domains.length ? "No domains match these filters." : "Your list is empty. Add a domain above or paste several names."}</td></tr>}
             </tbody>
           </table>
         </div>
