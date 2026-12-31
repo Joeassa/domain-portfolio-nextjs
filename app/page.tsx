@@ -1,6 +1,20 @@
 "use client";
 
 import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import {
+  IMPORT_FIELDS,
+  TEMPLATE_HEADERS,
+  emptyColumnMapping,
+  importCellText,
+  parseCsv,
+  parseImportRow,
+  suggestColumnMapping,
+  type ColumnMapping,
+  type ImportCell,
+  type ImportDateOrder,
+  type ImportField,
+  type ParsedImportValues,
+} from "./domain-import";
 
 type Status = "" | "Keep" | "Sell" | "Drop" | "Sold";
 type AutoRenew = "" | "yes" | "no";
@@ -48,6 +62,16 @@ type LookupResult = {
 };
 
 type Notice = { message: string; error: boolean };
+type ImportDraft = { filename: string; sheetName: string; headers: string[]; rows: ImportCell[][] };
+type ImportPreviewRow = {
+  rowNumber: number;
+  domain: string;
+  kind: "new" | "duplicate" | "invalid";
+  duplicateInPortfolio: boolean;
+  values: ParsedImportValues;
+  errors: string[];
+};
+type DuplicateImportMode = "skip" | "update";
 
 const STORAGE_KEY = "domain-portfolio-manual-v1";
 const LAST_BACKUP_KEY = "domain-portfolio-last-backup-v1";
@@ -269,6 +293,11 @@ export default function Home() {
   const [sortBy, setSortBy] = useState<"name" | "expiry" | "price">("name");
   const [lastBackupAt, setLastBackupAt] = useState("");
   const [currentTime, setCurrentTime] = useState(0);
+  const [importDraft, setImportDraft] = useState<ImportDraft | null>(null);
+  const [importMapping, setImportMapping] = useState<ColumnMapping>(emptyColumnMapping);
+  const [importDateOrder, setImportDateOrder] = useState<ImportDateOrder>("");
+  const [duplicateImportMode, setDuplicateImportMode] = useState<DuplicateImportMode>("skip");
+  const [importBusy, setImportBusy] = useState(false);
   const lookupCalls = useRef<number[]>([]);
   const domainsRef = useRef<DomainRecord[]>([]);
 
@@ -380,6 +409,34 @@ export default function Home() {
     }
     return { groups: [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)), notComparable };
   }, [domains]);
+  const importPreview = useMemo<ImportPreviewRow[]>(() => {
+    if (!importDraft) return [];
+    const portfolioDomains = new Set(domains.map((item) => normalizedDomain(item.domain)));
+    const seen = new Set(portfolioDomains);
+    return importDraft.rows.map((row, index) => {
+      const parsed = parseImportRow(row, importMapping, importDateOrder);
+      const overflow = row.slice(importDraft.headers.length).some((cell) => importCellText(cell) !== "");
+      if (overflow) parsed.errors.push("Row has extra cells beyond the header; quote comma-containing cells in comma-delimited CSV.");
+      const domain = parsed.values.domain ?? "";
+      const key = normalizedDomain(domain);
+      const duplicate = Boolean(domain && !parsed.errors.length && seen.has(key));
+      const duplicateInPortfolio = duplicate && portfolioDomains.has(key);
+      if (domain && !parsed.errors.length) seen.add(key);
+      return {
+        rowNumber: index + 2,
+        domain,
+        kind: parsed.errors.length ? "invalid" : duplicate ? "duplicate" : "new",
+        duplicateInPortfolio,
+        values: parsed.values,
+        errors: parsed.errors,
+      };
+    });
+  }, [importDraft, importMapping, importDateOrder, domains]);
+  const importCounts = useMemo(() => ({
+    newRows: importPreview.filter((row) => row.kind === "new").length,
+    duplicateRows: importPreview.filter((row) => row.kind === "duplicate").length,
+    invalidRows: importPreview.filter((row) => row.kind === "invalid").length,
+  }), [importPreview]);
 
   function commit(next: DomainRecord[]) {
     try {
@@ -790,6 +847,113 @@ export default function Home() {
     setNotice({ message: `${events.length} renewal reminder(s) exported. Domains without known expiry dates were skipped.`, error: false });
   }
 
+  async function handleDomainFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setImportBusy(true);
+    setImportDraft(null);
+    try {
+      const extension = file.name.toLowerCase().split(".").pop();
+      let rows: ImportCell[][];
+      let sheetName = "";
+      if (extension === "csv") {
+        rows = parseCsv(await file.text());
+      } else if (extension === "xlsx") {
+        const { default: readXlsxFile } = await import("read-excel-file/browser");
+        const sheets = await readXlsxFile(file);
+        if (!sheets.length) throw new Error("The Excel workbook has no worksheets.");
+        sheetName = sheets[0].sheet;
+        rows = sheets[0].data as ImportCell[][];
+      } else {
+        throw new Error("Choose a .csv or .xlsx file.");
+      }
+      if (rows.length < 2) throw new Error("The file must have a header row and at least one domain row.");
+      const headers = rows[0].map((cell, index) => importCellText(cell) || `Column ${index + 1}`);
+      const dataRows = rows.slice(1).filter((row) => row.some((cell) => importCellText(cell) !== ""));
+      if (!dataRows.length) throw new Error("The file has a header row but no data rows.");
+      setImportDraft({ filename: file.name, sheetName, headers, rows: dataRows });
+      setImportMapping(suggestColumnMapping(headers));
+      setImportDateOrder("");
+      setDuplicateImportMode("skip");
+      setNotice({
+        message: `Read ${dataRows.length} row(s) from ${file.name} in this browser. Match columns and review the preview before importing.`,
+        error: false,
+      });
+    } catch (error) {
+      setNotice({ message: `Could not read the domain file: ${getErrorMessage(error)}`, error: true });
+    } finally {
+      setImportBusy(false);
+      event.target.value = "";
+    }
+  }
+
+  function updateImportMapping(field: ImportField, column: string) {
+    setImportMapping((current) => ({ ...current, [field]: column }));
+  }
+
+  function exportImportTemplate() {
+    const contents = `\uFEFF${TEMPLATE_HEADERS.map(csvCell).join(",")}\r\n`;
+    downloadFile("domain-portfolio-import-template.csv", contents, "text/csv;charset=utf-8");
+    setNotice({ message: "CSV import template downloaded. Dates should use YYYY-MM-DD or the selected slash-date order.", error: false });
+  }
+
+  function applyDomainImport() {
+    const next = [...domainsRef.current];
+    let added = 0;
+    let updated = 0;
+    let unchanged = 0;
+    let skipped = 0;
+    const invalid = importPreview.filter((row) => row.kind === "invalid").length;
+    for (const row of importPreview) {
+      if (row.kind === "invalid") continue;
+      const domain = row.values.domain?.trim() ?? "";
+      const key = normalizedDomain(domain);
+      const existingIndex = next.findIndex((item) => normalizedDomain(item.domain) === key);
+      if (existingIndex < 0) {
+        const record: DomainRecord = { ...EMPTY_FORM, domain };
+        for (const field of IMPORT_FIELDS) {
+          const value = row.values[field.key];
+          if (value !== undefined) Object.assign(record, { [field.key]: value });
+        }
+        next.push(record);
+        added += 1;
+        continue;
+      }
+      if (duplicateImportMode === "skip") {
+        skipped += 1;
+        continue;
+      }
+      const existing = next[existingIndex];
+      const updates: Record<string, string> = {};
+      for (const field of IMPORT_FIELDS) {
+        if (field.key === "domain") continue;
+        const value = row.values[field.key];
+        if (value !== undefined && value !== "" && value !== existing[field.key]) updates[field.key] = value;
+      }
+      if (Object.keys(updates).length) {
+        next[existingIndex] = { ...existing, ...updates };
+        updated += 1;
+      } else {
+        unchanged += 1;
+      }
+    }
+    if (!added && !updated) {
+      setNotice({
+        message: `Nothing changed. ${skipped} duplicate(s) skipped, ${unchanged} duplicate(s) already matched, ${invalid} invalid row(s).`,
+        error: invalid > 0,
+      });
+      return;
+    }
+    if (commit(next)) {
+      setSelectedDomains([]);
+      setImportDraft(null);
+      setNotice({
+        message: `Import complete: ${added} new domain(s), ${updated} duplicate(s) updated, ${skipped} duplicate(s) skipped, ${unchanged} unchanged, ${invalid} invalid row(s) skipped.`,
+        error: invalid > 0,
+      });
+    }
+  }
+
   async function importBackup(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -842,6 +1006,23 @@ export default function Home() {
       : current.filter((domain) => !visible.includes(domain)));
   }
 
+  function importRowSummary(row: ImportPreviewRow) {
+    const mappedValues = IMPORT_FIELDS.filter((field) => field.key !== "domain" &&
+      row.values[field.key] !== undefined && row.values[field.key] !== "");
+    if (row.kind === "duplicate" && duplicateImportMode === "update") {
+      const current = domains.find((item) => normalizedDomain(item.domain) === normalizedDomain(row.domain));
+      if (current) {
+        const changes = mappedValues
+          .filter((field) => current[field.key] !== row.values[field.key])
+          .map((field) => `${field.label}: ${String(current[field.key] || "unknown")} → ${row.values[field.key]}`);
+        return changes.length ? changes.join(" · ") : "No nonblank changes.";
+      }
+    }
+    return mappedValues.length
+      ? mappedValues.map((field) => `${field.label}: ${row.values[field.key]}`).join(" · ")
+      : "No additional mapped values.";
+  }
+
   return (
     <main className="shell">
       <header className="page-header">
@@ -851,6 +1032,12 @@ export default function Home() {
           <p className="sub">A private, local place to track domains, renewals and next steps.</p>
         </div>
         <div className="toolbar">
+          <label className={`button${importBusy ? " disabled" : ""}`} htmlFor="domainFile">
+            {importBusy ? "Reading file…" : "Import domains"}
+          </label>
+          <input id="domainFile" type="file" accept=".csv,text/csv,.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            hidden disabled={importBusy} onChange={handleDomainFile} />
+          <button className="button" type="button" onClick={exportImportTemplate}>CSV template</button>
           <button className="button" type="button" onClick={exportBackup}>Export backup</button>
           <button className="button" type="button" onClick={exportCsv}>Export CSV</button>
           <button className="button" type="button" onClick={exportCalendar}>Renewal calendar</button>
@@ -866,6 +1053,82 @@ export default function Home() {
           ? " Please download a backup; backups older than 30 days need refreshing."
           : " Your backup is less than 30 days old."}
       </div>
+
+      {importDraft && (
+        <section className="panel import-panel" aria-label="Import domains preview">
+          <div className="panel-head">
+            <h2>Import domains</h2>
+            <span className="hint">{importDraft.filename}{importDraft.sheetName ? ` · worksheet: ${importDraft.sheetName}` : ""} · read in this browser only</span>
+          </div>
+          <p className="hint import-instructions">
+            Match the file columns below. Only Domain is required. Blank cells on duplicate rows are never used to clear saved values.
+          </p>
+          <div className="import-options">
+            {IMPORT_FIELDS.map((field) => (
+              <div className="field" key={field.key}>
+                <label htmlFor={`import-map-${field.key}`}>{field.label}{field.key === "domain" ? " *" : ""}</label>
+                <select id={`import-map-${field.key}`} className="control" value={importMapping[field.key]}
+                  onChange={(event) => updateImportMapping(field.key, event.target.value)}>
+                  <option value="">Not mapped</option>
+                  {importDraft.headers.map((header, index) => (
+                    <option key={`${index}-${header}`} value={String(index)}>{header} (column {index + 1})</option>
+                  ))}
+                </select>
+              </div>
+            ))}
+            <div className="field">
+              <label htmlFor="importDateOrder">Slash date order (for example 03/04/2027)</label>
+              <select id="importDateOrder" className="control" value={importDateOrder}
+                onChange={(event) => setImportDateOrder(event.target.value as ImportDateOrder)}>
+                <option value="">Choose if dates use slashes</option>
+                <option value="day-first">Day first (03/04 = 3 April)</option>
+                <option value="month-first">Month first (03/04 = March 4)</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="duplicateImportMode">When a domain already exists</label>
+              <select id="duplicateImportMode" className="control" value={duplicateImportMode}
+                onChange={(event) => setDuplicateImportMode(event.target.value as DuplicateImportMode)}>
+                <option value="skip">Skip duplicates (default)</option>
+                <option value="update">Update with nonblank cells</option>
+              </select>
+            </div>
+          </div>
+          <div className="import-counts" aria-live="polite">
+            <span className="import-new">{importCounts.newRows} new</span>
+            <span className="import-duplicate">{importCounts.duplicateRows} duplicate</span>
+            <span className="import-invalid">{importCounts.invalidRows} invalid</span>
+          </div>
+          <div className="import-preview-wrap">
+            <table className="import-preview">
+              <thead><tr><th>File row</th><th>Domain</th><th>Preview</th></tr></thead>
+              <tbody>
+                {importPreview.map((row) => (
+                  <tr className={`import-${row.kind}`} key={row.rowNumber}>
+                    <td data-label="File row">{row.rowNumber}</td>
+                    <td data-label="Domain">{row.domain || "unknown"}</td>
+                    <td data-label="Preview">
+                      <strong>{row.kind === "new" ? "New" : row.kind === "duplicate"
+                        ? row.duplicateInPortfolio ? "Duplicate · in portfolio" : "Duplicate · in file"
+                        : "Invalid"}</strong>
+                      <div>{row.kind === "invalid" ? row.errors.join(" ") : importRowSummary(row)}</div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="editor-actions">
+            <button className="button primary" type="button"
+              disabled={!importCounts.newRows && (duplicateImportMode === "skip" || !importCounts.duplicateRows)}
+              onClick={applyDomainImport}>
+              Import {importCounts.newRows} new{duplicateImportMode === "update" ? `, update ${importCounts.duplicateRows} duplicate` : ""}
+            </button>
+            <button className="button" type="button" onClick={() => setImportDraft(null)}>Cancel import</button>
+          </div>
+          <p className="hint import-privacy">Files are parsed locally in your browser and are not sent to the server. Imports do not perform registry lookups.</p>
+        </section>
+      )}
 
       <section className="panel lookup-panel">
         <div className="panel-head">

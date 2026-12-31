@@ -66,6 +66,21 @@ h2 { margin: 0; font-size: 16px; letter-spacing: -.015em; }
 .currency-total { font-size: 16px; font-weight: 700; }
 .backup-reminder { margin: -10px 0 18px; color: var(--muted); font-size: 12px; }
 .backup-reminder.due { color: var(--orange); }
+.button.disabled { opacity: .7; cursor: wait; }
+.import-panel { margin-bottom: 18px; }
+.import-instructions, .import-privacy { margin: 0 0 12px; }
+.import-options { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.import-counts { display: flex; gap: 16px; margin: 14px 0 8px; font-size: 12px; font-weight: 700; }
+.import-new { color: var(--green); }
+.import-duplicate { color: var(--orange); }
+.import-invalid { color: var(--red); }
+.import-preview-wrap { max-height: 340px; overflow: auto; border: 1px solid var(--line); border-radius: 9px; }
+.import-preview { min-width: 700px; }
+.import-preview td:last-child { min-width: 300px; overflow-wrap: anywhere; }
+.import-preview tr.import-invalid td { color: #ffc0c0; }
+.import-preview tr.import-duplicate td { color: #ffd18e; }
+.import-preview tr.import-new td { color: #e2f0d2; }
+.import-preview td strong { display: block; margin-bottom: 3px; }
 .section-grid { grid-template-columns: minmax(0, 1.3fr) minmax(290px, .7fr); margin-bottom: 18px; }
 .panel { padding: 18px; min-width: 0; }
 .panel-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 14px; }
@@ -135,12 +150,14 @@ td.notes { max-width: 200px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .editor-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .span-4 { grid-column: span 2; }
   .lookup-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .import-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 760px) {
   .table-panel { overflow: visible; }
   .table-wrap { overflow: visible; }
   table { min-width: 0; display: block; }
+  .import-preview { min-width: 0; }
   thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
   tbody { display: grid; gap: 10px; padding: 10px; }
   tbody tr { display: grid; grid-template-columns: 1fr; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--panel); }
@@ -161,6 +178,7 @@ td.notes { max-width: 200px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .toolbar .button { min-width: 0; padding: 9px 7px; font-size: 12px; }
   .metrics, .expiry-grid { grid-template-columns: 1fr; }
   .editor-grid { grid-template-columns: 1fr; }
+  .import-options { grid-template-columns: 1fr; }
   .span-2, .span-4 { grid-column: span 1; }
   .bulk-row { grid-template-columns: 1fr; }
   .bulk-row .button { justify-self: start; }

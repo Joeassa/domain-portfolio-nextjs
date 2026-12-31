@@ -26,6 +26,9 @@ The route requests only HTTPS RDAP servers listed for the domain in IANA's DNS R
 
 ## Portfolio features
 
+- Import domains from CSV or `.xlsx` in the browser. Choose column mappings, confirm day-first or month-first slash dates, review new/duplicate/invalid rows, and optionally update duplicates without blank cells clearing saved values. Imports never trigger registry lookups.
+- The `.xlsx` reader is `read-excel-file` 9.3.35 using its browser entry point; it was recently updated and `npm audit` reported zero known vulnerabilities at implementation time. The import file is read locally and is not uploaded.
+- Download a header-only CSV template from the dashboard. Semicolon-delimited CSV and quoted comma-decimal cells are supported; unambiguous inline currencies such as `EUR` and `€` are retained, while ambiguous currency symbols are left unknown.
 - Refresh a saved domain or select several. Lookups run sequentially, up to 20 per 10 minutes per browser session, and each set of registry changes requires confirmation before being saved. The API has its own rate limit as a second guard.
 - The action panel flags expired domains, expirations within 30 days, and auto-renew that is off or unknown.
 - Download future 30-day and 7-day reminders for known expiry dates as an `.ics` calendar file.
